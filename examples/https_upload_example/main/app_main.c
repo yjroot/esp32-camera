@@ -20,6 +20,7 @@
 #include <esp_tls.h>
 #include <esp_crt_bundle.h>
 #include <driver/gpio.h>
+#include <driver/ledc.h>
 #include <cJSON.h>
 
 #include "freertos/FreeRTOS.h"
@@ -47,6 +48,22 @@ static const char* s_ssid_list[2] = {WIFI_SSID_PRIMARY, WIFI_SSID_FALLBACK};
 
 // Number of retries before switching to alternate SSID
 #define SSID_SWITCH_THRESHOLD 1
+
+// Flash LED PWM configuration
+#define FLASH_LEDC_TIMER       LEDC_TIMER_1
+#define FLASH_LEDC_CHANNEL     LEDC_CHANNEL_1
+#define FLASH_LEDC_DUTY_RES    LEDC_TIMER_8_BIT  // 8-bit resolution (0-255)
+#define FLASH_LEDC_FREQUENCY   5000               // 5kHz
+
+// Flash brightness (0-255, 0=off, 255=max brightness)
+#define FLASH_BRIGHTNESS_DEFAULT  200  // Default brightness (약 78%)
+static uint8_t s_flash_brightness = FLASH_BRIGHTNESS_DEFAULT;
+
+// Forward declarations
+static void flash_led_init(void);
+static void flash_led_on(void);
+static void flash_led_off(void);
+static void flash_led_set_brightness(uint8_t brightness);
 
 // Camera configuration
 static camera_config_t camera_config = {
@@ -268,18 +285,64 @@ static esp_err_t init_camera(void)
     // Wait a bit more for stability
     vTaskDelay(200 / portTICK_RATE_MS);
 
+    // Initialize flash LED PWM
+    flash_led_init();
+
     return ESP_OK;
 }
 
 /**
- * Turn on flash LED
+ * Initialize flash LED with PWM
+ */
+static void flash_led_init(void)
+{
+#ifdef FLASH_LED_PIN
+    // Configure LEDC timer
+    ledc_timer_config_t ledc_timer = {
+        .speed_mode       = LEDC_LOW_SPEED_MODE,
+        .duty_resolution  = FLASH_LEDC_DUTY_RES,
+        .timer_num        = FLASH_LEDC_TIMER,
+        .freq_hz          = FLASH_LEDC_FREQUENCY,
+        .clk_cfg          = LEDC_AUTO_CLK
+    };
+    ledc_timer_config(&ledc_timer);
+
+    // Configure LEDC channel
+    ledc_channel_config_t ledc_channel = {
+        .gpio_num       = FLASH_LED_PIN,
+        .speed_mode     = LEDC_LOW_SPEED_MODE,
+        .channel        = FLASH_LEDC_CHANNEL,
+        .intr_type      = LEDC_INTR_DISABLE,
+        .timer_sel      = FLASH_LEDC_TIMER,
+        .duty           = 0,  // Start with LED off
+        .hpoint         = 0
+    };
+    ledc_channel_config(&ledc_channel);
+
+    ESP_LOGI(TAG, "Flash LED PWM initialized");
+#endif
+}
+
+/**
+ * Set flash LED brightness (0-255)
+ */
+static void flash_led_set_brightness(uint8_t brightness)
+{
+#ifdef FLASH_LED_PIN
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, FLASH_LEDC_CHANNEL, brightness);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, FLASH_LEDC_CHANNEL);
+    ESP_LOGI(TAG, "Flash LED brightness set to %d/255", brightness);
+#endif
+}
+
+/**
+ * Turn on flash LED with configured brightness
  */
 static void flash_led_on(void)
 {
 #ifdef FLASH_LED_PIN
-    gpio_set_direction(FLASH_LED_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(FLASH_LED_PIN, 1);
-    ESP_LOGI(TAG, "Flash LED turned on");
+    flash_led_set_brightness(s_flash_brightness);
+    ESP_LOGI(TAG, "Flash LED turned on with brightness %d/255", s_flash_brightness);
 #endif
 }
 
@@ -289,27 +352,38 @@ static void flash_led_on(void)
 static void flash_led_off(void)
 {
 #ifdef FLASH_LED_PIN
-    gpio_set_level(FLASH_LED_PIN, 0);
+    flash_led_set_brightness(0);
     ESP_LOGI(TAG, "Flash LED turned off");
 #endif
 }
 
 /**
- * Capture JPEG image with retry logic
+ * Capture JPEG image with retry logic and buffer flushing
  */
 static camera_fb_t* capture_image(void)
 {
     ESP_LOGI(TAG, "Turning on flash...");
     flash_led_on();
 
-    // Wait longer for flash to stabilize and camera to adjust
+    // Wait for flash to stabilize
     vTaskDelay(300 / portTICK_RATE_MS);
+
+    // Flush old frames from buffer by capturing and discarding them
+    ESP_LOGI(TAG, "Flushing old frames from camera buffer...");
+    for (int i = 0; i < 2; i++) {
+        camera_fb_t *dummy_fb = esp_camera_fb_get();
+        if (dummy_fb) {
+            esp_camera_fb_return(dummy_fb);
+            ESP_LOGI(TAG, "Discarded old frame %d/2", i + 1);
+        }
+        vTaskDelay(100 / portTICK_RATE_MS);
+    }
 
     camera_fb_t *fb = NULL;
 
-    // Try to capture image with retry
+    // Now capture the actual fresh frame with retry
     for (int retry = 0; retry < 3; retry++) {
-        ESP_LOGI(TAG, "Capturing image (attempt %d/3)...", retry + 1);
+        ESP_LOGI(TAG, "Capturing fresh image (attempt %d/3)...", retry + 1);
         fb = esp_camera_fb_get();
 
         if (fb) {
@@ -511,6 +585,7 @@ static int fetch_sleep_config(void)
             // Parse JSON
             cJSON *json = cJSON_Parse(config_response_buffer);
             if (json != NULL) {
+                // Parse sleep_seconds
                 cJSON *sleep_item = cJSON_GetObjectItem(json, "sleep_seconds");
                 if (cJSON_IsNumber(sleep_item)) {
                     sleep_seconds = sleep_item->valueint;
@@ -518,9 +593,25 @@ static int fetch_sleep_config(void)
                 } else {
                     ESP_LOGW(TAG, "sleep_seconds not found in JSON, using default: %d", DEEP_SLEEP_DURATION_SEC);
                 }
+
+                // Parse flash_brightness
+                cJSON *brightness_item = cJSON_GetObjectItem(json, "flash_brightness");
+                if (cJSON_IsNumber(brightness_item)) {
+                    int brightness_value = brightness_item->valueint;
+                    if (brightness_value >= 0 && brightness_value <= 255) {
+                        s_flash_brightness = (uint8_t)brightness_value;
+                        ESP_LOGI(TAG, "Received flash_brightness from server: %d", s_flash_brightness);
+                    } else {
+                        ESP_LOGW(TAG, "flash_brightness out of range (0-255): %d, using default: %d",
+                                 brightness_value, FLASH_BRIGHTNESS_DEFAULT);
+                    }
+                } else {
+                    ESP_LOGW(TAG, "flash_brightness not found in JSON, using default: %d", FLASH_BRIGHTNESS_DEFAULT);
+                }
+
                 cJSON_Delete(json);
             } else {
-                ESP_LOGE(TAG, "Failed to parse JSON, using default: %d", DEEP_SLEEP_DURATION_SEC);
+                ESP_LOGE(TAG, "Failed to parse JSON, using defaults");
             }
         } else {
             ESP_LOGW(TAG, "Server returned non-200 status, using default: %d", DEEP_SLEEP_DURATION_SEC);
@@ -534,10 +625,28 @@ static int fetch_sleep_config(void)
 }
 
 /**
- * Enter deep sleep
+ * Enter deep sleep with proper camera power-off
  */
 static void enter_deep_sleep(int sleep_seconds)
 {
+    ESP_LOGI(TAG, "Preparing for deep sleep...");
+
+    // Ensure camera is deinitialized
+    esp_camera_deinit();
+    ESP_LOGI(TAG, "Camera deinitialized");
+
+    // Hardware power-off camera using PWDN pin
+#ifdef CAM_PIN_PWDN
+    if (CAM_PIN_PWDN != -1) {
+        gpio_set_direction(CAM_PIN_PWDN, GPIO_MODE_OUTPUT);
+        gpio_set_level(CAM_PIN_PWDN, 1);  // Power down camera
+        ESP_LOGI(TAG, "Camera powered down via PWDN pin");
+    }
+#endif
+
+    // Turn off flash LED
+    flash_led_off();
+
     ESP_LOGI(TAG, "Entering deep sleep for %d seconds...", sleep_seconds);
 
     // Configure deep sleep
@@ -571,7 +680,6 @@ void app_main(void)
     // Connect to WiFi
     if (wifi_connect_with_retry() != ESP_OK) {
         ESP_LOGE(TAG, "WiFi connection failed, entering deep sleep...");
-        esp_camera_deinit();
         enter_deep_sleep(sleep_seconds);
         return;
     }
@@ -585,7 +693,6 @@ void app_main(void)
         ESP_LOGE(TAG, "Image capture failed, entering deep sleep...");
         esp_wifi_stop();
         esp_wifi_deinit();
-        esp_camera_deinit();
         enter_deep_sleep(sleep_seconds);
         return;
     }
@@ -596,10 +703,9 @@ void app_main(void)
     // Return frame buffer
     esp_camera_fb_return(fb);
 
-    // Clean up
+    // Clean up WiFi (camera will be cleaned up in enter_deep_sleep)
     esp_wifi_stop();
     esp_wifi_deinit();
-    esp_camera_deinit();
 
     if (upload_result == ESP_OK) {
         ESP_LOGI(TAG, "All tasks completed successfully!");
